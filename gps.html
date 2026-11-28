@@ -154,6 +154,44 @@
             const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
             return (R * c) * 1000;
         };
+
+        // Geolocation guard: browsers only allow GPS on https:// or localhost (not file://)
+        const gpsUnavailableReason = () => {
+            if (!('geolocation' in navigator)) return "This browser does not support GPS.";
+            if (!window.isSecureContext) return "GPS needs https:// or http://localhost. Run this file from a local server (python -m http.server 8000) instead of opening it directly.";
+            return null;
+        };
+
+        // Geocoding with fallbacks: Nominatim -> Photon (both keyless). Returns {lat,lng} or null.
+        const geocodeQuery = async (query) => {
+            // 1. Nominatim
+            try {
+                const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=1`);
+                if (res.ok) {
+                    const json = await res.json();
+                    if (json && json.length > 0) {
+                        return { lat: parseFloat(json[0].lat), lng: parseFloat(json[0].lon) };
+                    }
+                }
+            } catch (e) {
+                console.warn("Nominatim failed, trying Photon...", e);
+            }
+            // 2. Photon (komoot) - CORS friendly, no key
+            try {
+                const res = await fetch(`https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&limit=1`);
+                if (res.ok) {
+                    const json = await res.json();
+                    const f = json && json.features && json.features[0];
+                    if (f && f.geometry && f.geometry.coordinates) {
+                        return { lat: f.geometry.coordinates[1], lng: f.geometry.coordinates[0] };
+                    }
+                }
+            } catch (e) {
+                console.warn("Photon failed", e);
+            }
+            return null;
+        };
+
         const AddressForm = ({ type, data, onChange, onCoordsUpdate }) => {
             const [isLoadingPin, setIsLoadingPin] = useState(false);
             const [isLoadingGeo, setIsLoadingGeo] = useState(false);
@@ -173,6 +211,7 @@
             const handlePincodeSearch = async () => {
                 if (data.pincode.length !== 6) return;
                 setIsLoadingPin(true);
+                setGeoError('');
                 setLocalities([]); // Clear previous
                 try {
                     const res = await fetch(`https://api.postalpincode.in/pincode/${data.pincode}`);
@@ -195,7 +234,7 @@
                     } else {
                         setGeoError("Invalid Pincode");
                     }
-                } catch (e) { console.error(e); setGeoError("API Error"); }
+                } catch (e) { console.error(e); setGeoError("Pincode API error. Check your internet connection."); }
                 setIsLoadingPin(false);
             };
 
@@ -211,7 +250,6 @@
                         const lng = parseFloat(parts[1]);
 
                         if (!isNaN(lat) && !isNaN(lng)) {
-                            // If valid coordinates, use them immediately
                             onCoordsUpdate(lat, lng);
                             setIsLoadingGeo(false);
                             return;
@@ -224,7 +262,6 @@
                 }
 
                 // 2. FALLBACK: Geocode based on Address fields
-                // Construct query from 4 main fields
                 const queryParts = [
                     data.locality,
                     data.block,
@@ -241,66 +278,41 @@
                     return;
                 }
 
-                try {
-                    // Using Nominatim for Geocoding.
-                    // Note: This often returns 403 Forbidden if run from file:// protocol due to missing User-Agent/Referer.
-                    const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=1`;
-                    // Attempt to fetch
-                    const res = await fetch(url);
+                // Online geocoders (Nominatim, then Photon)
+                const found = await geocodeQuery(query);
+                if (found) {
+                    onCoordsUpdate(found.lat, found.lng);
+                    setIsLoadingGeo(false);
+                    return;
+                }
 
-                    if (!res.ok) {
-                        // Handle 403 (Forbidden) or 429 (Rate Limit) specifically
-                        if (res.status === 403 || res.status === 429) {
-                            throw new Error('BLOCKED');
-                        }
-                        throw new Error('NETWORK');
+                // Offline fallback for demo
+                const lowerQuery = query.toLowerCase();
+                let fallbackCoords = null;
+
+                const offlineDB = {
+                    'madurai': { lat: 9.9252, lng: 78.1198 },
+                    'chennai': { lat: 13.0827, lng: 80.2707 },
+                    'bangalore': { lat: 12.9716, lng: 77.5946 },
+                    'bengaluru': { lat: 12.9716, lng: 77.5946 },
+                    'coimbatore': { lat: 11.0168, lng: 76.9558 },
+                    'delhi': { lat: 28.7041, lng: 77.1025 },
+                    'mumbai': { lat: 19.0760, lng: 72.8777 },
+                    'tvs nagar': { lat: 9.942, lng: 78.106 }
+                };
+
+                for (const [key, coords] of Object.entries(offlineDB)) {
+                    if (lowerQuery.includes(key)) {
+                        fallbackCoords = coords;
+                        break;
                     }
+                }
 
-                    const json = await res.json();
-
-                    if (json && json.length > 0) {
-                        const lat = parseFloat(json[0].lat);
-                        const lng = parseFloat(json[0].lon);
-                        onCoordsUpdate(lat, lng);
-                    } else {
-                        setGeoError('Address not found. Try entering GPS manually.');
-                    }
-                } catch (e) {
-                    console.warn("Geocoding API failed, trying offline fallback...", e);
-
-                    // --- WOW FACTOR: Offline Fallback for Demo ---
-                    const lowerQuery = query.toLowerCase();
-                    let fallbackCoords = null;
-
-                    const offlineDB = {
-                        'madurai': { lat: 9.9252, lng: 78.1198 },
-                        'chennai': { lat: 13.0827, lng: 80.2707 },
-                        'bangalore': { lat: 12.9716, lng: 77.5946 },
-                        'bengaluru': { lat: 12.9716, lng: 77.5946 },
-                        'coimbatore': { lat: 11.0168, lng: 76.9558 },
-                        'delhi': { lat: 28.7041, lng: 77.1025 },
-                        'mumbai': { lat: 19.0760, lng: 72.8777 },
-                        'tvs nagar': { lat: 9.942, lng: 78.106 } // Specific fix for user's query
-                    };
-
-                    // Simple fuzzy search
-                    for (const [key, coords] of Object.entries(offlineDB)) {
-                        if (lowerQuery.includes(key)) {
-                            fallbackCoords = coords;
-                            break;
-                        }
-                    }
-
-                    if (fallbackCoords) {
-                        onCoordsUpdate(fallbackCoords.lat, fallbackCoords.lng);
-                        setGeoError('Offline Mode: Used approximate location (API Blocked)');
-                    } else {
-                        if (e.message === 'BLOCKED') {
-                            setGeoError('API Blocked. Please Use "GPS Coordinates" field below.');
-                        } else {
-                            setGeoError('Network error. Suggest using "GPS Coordinates" manually.');
-                        }
-                    }
+                if (fallbackCoords) {
+                    onCoordsUpdate(fallbackCoords.lat, fallbackCoords.lng);
+                    setGeoError('Offline Mode: Used approximate location (geocoders unreachable)');
+                } else {
+                    setGeoError('Address lookup failed. Please enter "GPS Coordinates" manually.');
                 }
                 setIsLoadingGeo(false);
             };
@@ -427,14 +439,13 @@
         };
 
         // --- MAP COMPONENT ---
-        // --- MAP COMPONENT ---
         const MapComponent = ({ targetLat, targetLng, radius, targetType = 'default', driverLocation, driverAccuracy, routeStart, routeEnd, onRouteFound, className, id, interactive = true, lastRefreshType = 'MANUAL' }) => {
             const mapRef = useRef(null);
             const mapInstanceRef = useRef(null);
             const markersRef = useRef({ target: null, driver: null, accuracyCircle: null });
             const circleRef = useRef(null);
             const routingControlRef = useRef(null);
-            // Fix: Use ref to access latest refresh type inside callbacks (stale closure prevention)
+            // Use ref to access latest refresh type inside callbacks (stale closure prevention)
             const lastRefreshTypeRef = useRef(lastRefreshType);
             // Animation Refs
             const requestRef = useRef();
@@ -478,11 +489,24 @@
                         keyboard: interactive
                     }).setView([20.5937, 78.9629], 5);
 
-                    L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
-                        attribution: '&copy; OpenStreetMap &copy; CartoDB',
-                        subdomains: 'abcd',
+                    // Keyless tiles (CARTO now requires an API key). Esri first, OpenStreetMap as fallback.
+                    const baseMap = mapInstanceRef.current;
+                    const esriTiles = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', {
+                        attribution: 'Tiles &copy; Esri',
                         maxZoom: 19
-                    }).addTo(mapInstanceRef.current);
+                    });
+                    const osmTiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                        attribution: '&copy; OpenStreetMap contributors',
+                        maxZoom: 19
+                    });
+                    let usedFallback = false;
+                    esriTiles.on('tileerror', () => {
+                        if (usedFallback) return;
+                        usedFallback = true;
+                        baseMap.removeLayer(esriTiles);
+                        osmTiles.addTo(baseMap);
+                    });
+                    esriTiles.addTo(baseMap);
                     setTimeout(() => mapInstanceRef.current.invalidateSize(), 500);
                 }
 
@@ -537,32 +561,32 @@
                             className: 'custom-div-icon',
                             html: `<div class="lorry-icon-wrapper" style="position:relative; width:40px; height:80px; filter: drop-shadow(0 4px 6px rgba(0,0,0,0.3)); transition: transform 0.3s ease-out;">
                                      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 200" fill="none" style="width:100%; height:100%;">
-                                        {/* Chassis */}
+                                        <!-- Chassis -->
                                         <rect x="30" y="20" width="40" height="170" rx="4" fill="#333" />
-                                        
-                                        {/* Wheels - Front */}
+
+                                        <!-- Wheels - Front -->
                                         <rect x="8" y="30" width="14" height="26" rx="4" fill="#1a1a1a" />
                                         <rect x="78" y="30" width="14" height="26" rx="4" fill="#1a1a1a" />
-                                        
-                                        {/* Wheels - Rear */}
+
+                                        <!-- Wheels - Rear -->
                                         <rect x="8" y="140" width="14" height="26" rx="4" fill="#1a1a1a" />
                                         <rect x="78" y="140" width="14" height="26" rx="4" fill="#1a1a1a" />
                                         <rect x="8" y="170" width="14" height="26" rx="4" fill="#1a1a1a" />
                                         <rect x="78" y="170" width="14" height="26" rx="4" fill="#1a1a1a" />
-                                        
-                                        {/* Trailer */}
-                                        <rect x="15" y="60" width="70" height="135" rx="3" fill="#f8fafc" stroke="#64748b" strokeWidth="2" />
-                                        <line x1="15" y1="100" x2="85" y2="100" stroke="#e2e8f0" strokeWidth="2" />
-                                        <line x1="15" y1="145" x2="85" y2="145" stroke="#e2e8f0" strokeWidth="2" />
-                                        
-                                        {/* Logo on Trailer - Rotated */}
-                                        <image href="./haggl-logo.png" x="-15" y="97" width="130" height="60" transform="rotate(-90 50 127)" preserveAspectRatio="xMidYMid contain" opacity="0.9" />
 
-                                        {/* Cab Body */}
-                                        <path d="M20 50V20a8 8 0 0 1 8-8h44a8 8 0 0 1 8 8v30H20z" fill="#FFCC00" stroke="#b45309" strokeWidth="2" />
+                                        <!-- Trailer -->
+                                        <rect x="15" y="60" width="70" height="135" rx="3" fill="#f8fafc" stroke="#64748b" stroke-width="2" />
+                                        <line x1="15" y1="100" x2="85" y2="100" stroke="#e2e8f0" stroke-width="2" />
+                                        <line x1="15" y1="145" x2="85" y2="145" stroke="#e2e8f0" stroke-width="2" />
+
+                                        <!-- Logo on Trailer - Rotated -->
+                                        <image href="./haggl-logo.png" x="-15" y="97" width="130" height="60" transform="rotate(-90 50 127)" preserveAspectRatio="xMidYMid meet" opacity="0.9" />
+
+                                        <!-- Cab Body -->
+                                        <path d="M20 50V20a8 8 0 0 1 8-8h44a8 8 0 0 1 8 8v30H20z" fill="#FFCC00" stroke="#b45309" stroke-width="2" />
                                         <path d="M24 16h52v12H24z" fill="#3b82f6" opacity="0.8" />
-                                        
-                                        {/* Mirrors */}
+
+                                        <!-- Mirrors -->
                                         <rect x="10" y="18" width="6" height="14" rx="2" fill="#fbbf24" stroke="#b45309" />
                                         <rect x="84" y="18" width="6" height="14" rx="2" fill="#fbbf24" stroke="#b45309" />
                                      </svg>
@@ -637,6 +661,8 @@
                     } else {
                         // CREATE new control
                         routingControlRef.current = L.Routing.control({
+                            // Explicit OSRM router (public demo server - fine for testing, use a hosted provider for production)
+                            router: L.Routing.osrmv1({ serviceUrl: 'https://router.project-osrm.org/route/v1' }),
                             waypoints: [
                                 L.latLng(routeStart.lat, routeStart.lng),
                                 L.latLng(routeEnd.lat, routeEnd.lng)
@@ -653,7 +679,7 @@
                                     const summary = routes[0].summary;
                                     if (onRouteFound) onRouteFound(summary.totalDistance, summary.totalTime);
 
-                                    // AUTO-FIT TO ROUTE (Fix for Circular View)
+                                    // AUTO-FIT TO ROUTE
                                     // Only center if NOT auto-refresh
                                     if (lastRefreshTypeRef.current !== 'AUTO') {
                                         map.fitBounds(routes[0].coordinates, {
@@ -663,6 +689,9 @@
                                         });
                                     }
                                 }
+                            })
+                            .on('routingerror', function (e) {
+                                console.warn("Routing failed (OSRM demo server may be down or rate-limited):", e && e.error && e.error.message);
                             })
                             .addTo(map);
                     }
@@ -679,7 +708,7 @@
                 }
 
                 // --- 4. RE-CENTER MAP (Fit Bounds) ---
-                // Only use manual fitting if we are NOT routing. 
+                // Only use manual fitting if we are NOT routing.
                 // If routing is active, we rely purely on 'routesfound' above to fit the exact path geometry.
                 const isRouting = routeStart && routeEnd && routeStart.lat && routeEnd.lat;
 
@@ -698,14 +727,11 @@
                         if (!driverLocation) map.setView([targetLat, targetLng], 14);
                     }
                 }
-                // IF isRouting == true: Do nothing here. The 'routesfound' callback above will handle the camera.
-                // This prevents the map from "jumping" to the driver location and then to the route.
             }, [targetLat, targetLng, radius, targetType, driverLocation, driverAccuracy, routeStart, routeEnd, lastRefreshType]);
 
             return <div ref={mapRef} id={mapId} className={className || "w-full h-full"}></div>;
         };
 
-        // --- SUCCESS POPUP COMPONENT ---
         // --- SUCCESS POPUP COMPONENT (Full Screen Flash) ---
         const SuccessPopup = ({ isOpen, onClose, color = "green" }) => {
             if (!isOpen) return null;
@@ -921,13 +947,13 @@
             const normalizedRadius = radius - stroke * 2;
             const circumference = normalizedRadius * 2 * Math.PI;
 
-            // LOADER LOGIC: 
+            // LOADER LOGIC:
             // 1. If no route distance yet -> Indeterminate (back and forth)
             // 2. If route found -> Complete full circle
             const isRouteCalculated = routeStats.distance > 0;
             const strokeDashoffset = isRouteCalculated ? 0 : circumference; // 0 = Full Circle
 
-            // NEW: Check if order is valid
+            // Check if order is valid
             const isOrderValid = pickup.lat && drop.lat;
 
             // Determine Button Color based on Status
@@ -943,11 +969,9 @@
 
                 // 1. ALWAYS Trigger Fresh GPS Fetch on Slide (Visual + Data)
                 try {
-                    // This calls the parent's handleManualCheckIn which turns on the spinner (isSearching)
-                    // and returns the fresh coordinates.
-                    currentLoc = await onForceRefresh();
+                    currentLoc = await onForceRefresh('MANUAL');
                 } catch (e) {
-                    setLocationAlertMessage("Cannot fetch GPS. Enable GPS or try again.");
+                    setLocationAlertMessage((e && e.message) || "Cannot fetch GPS. Enable GPS or try again.");
                     setShowLocationAlert(true);
                     setLocalResetKey(prev => prev + 1);
                     return;
@@ -965,7 +989,6 @@
                             return; // STOP
                         }
                     } else {
-                        // fallback
                         setLocationAlertMessage("GPS signal weak. Cannot verify location.");
                         setShowLocationAlert(true);
                         setLocalResetKey(prev => prev + 1); // RESET BUTTON
@@ -1048,7 +1071,7 @@
 
                         {/* Refresh Button (Manual Fetch Only) */}
                         <button
-                            onClick={onForceRefresh}
+                            onClick={() => onForceRefresh('MANUAL').catch(() => { })}
                             className={`p-2 rounded-full shadow-lg border border-white/10 transition-all flex items-center justify-center
                                 ${refreshStatus !== 'IDLE' ? (refreshStatus === 'AUTO' ? 'bg-green-500 text-white animate-spin ring-2 ring-green-400' : 'bg-amber-500 text-white animate-spin ring-2 ring-amber-400') : 'bg-gray-800 hover:bg-gray-700 text-white'}
                             `}
@@ -1192,7 +1215,6 @@
         };
 
         // --- ADMIN DASHBOARD (ZOMATO STYLE) ---
-        // --- ADMIN DASHBOARD (ZOMATO STYLE) ---
         const AdminDashboard = ({ pickup, drop, driverLocation, routeStats, orderStatus, onRefresh, isAutoRefresh, onToggleAutoRefresh, refreshStatus }) => {
             const isSearching = refreshStatus !== 'IDLE';
             const [isExpanded, setIsExpanded] = useState(false);
@@ -1231,7 +1253,6 @@
                                     {orderStatus === 'ACCEPTED' ? 'Arriving at pickup location' : 'Waiting for partner confirmation'}
                                 </p>
                             </div>
-                            {/* REMOVED: Target Icon Container */}
                         </div>
 
                         {/* Stats Row & Toggle */}
@@ -1308,7 +1329,7 @@
 
             // LOGISTICS STATE
             const [status, setStatus] = useState('PICKUP'); // 'PICKUP' | 'DROP'
-            const [orderStatus, setOrderStatus] = useState('PENDING'); // 'PENDING' | 'ACCEPTED'
+            const [orderStatus, setOrderStatus] = useState('PENDING'); // 'PENDING' | 'ACCEPTED' | 'IN_TRANSIT' | 'COMPLETED'
 
             // Sync Admin View Status with Order Progress
             useEffect(() => {
@@ -1325,7 +1346,7 @@
             const [refreshStatus, setRefreshStatus] = useState('IDLE');
             const [driverAccuracy, setDriverAccuracy] = useState(null);
 
-            // AUTO REFRESH STATE (Lifted from DriverView)
+            // AUTO REFRESH STATE
             const [lastRefreshType, setLastRefreshType] = useState('MANUAL');
             const [isAutoRefresh, setIsAutoRefresh] = useState(false);
             const [retryCountdown, setRetryCountdown] = useState(10);
@@ -1338,7 +1359,7 @@
             let routingFrom = null;
             let routingTo = null;
 
-            // ROUTING LOGIC UPDATE: 
+            // ROUTING LOGIC:
             // Only show blue route AFTER driver confirmation (Accepted/In_Transit)
             if (orderStatus === 'IN_TRANSIT') {
                 // Route: Driver -> Drop
@@ -1353,57 +1374,71 @@
 
             const activeTarget = status === 'PICKUP' ? pickup : drop;
 
-            // NEW: Use watchPosition for high-accuracy continuous tracking
-            // REMOVED: watchPosition logic. 
-            // We now rely exclusively on the 10s interval timer (handleManualCheckIn) when isAutoRefresh is True.
-            // This satisfies the "once in every 10seconds" requirement.
-
-            /* 
-               Legacy watchPosition removed to prevent continuous updates overtaking the 10s gap rule.
-            */
-
-            const handleDriverAction = async (action) => {
-                // FETCH FRESH LOCATION IF AUTO-REFRESH IS OFF
-                let currentLoc = driverLocation;
-
-                if (!isAutoRefresh) {
-                    try {
-                        // Quick promise wrapper for current position
-                        const pos = await new Promise((resolve, reject) => {
-                            navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 5000 });
-                        });
-                        const { latitude, longitude, accuracy } = pos.coords;
-                        currentLoc = { lat: latitude, lng: longitude };
-                        setDriverLocation(currentLoc);
-                        setDriverAccuracy(accuracy);
-                    } catch (e) {
-                        console.warn("Manual fetch failed on slide", e);
-                        // Fallback to existing or error
-                        if (!currentLoc) {
-                            alert("Cannot fetch GPS. Please enable GPS or try again.");
-                            setActionAttempt(prev => prev + 1);
+            // Manual Check-in - returns a Promise with fresh coordinates
+            // NOTE: `type` is normalised so a click event passed in by accident can't corrupt state.
+            const handleManualCheckIn = (type = 'MANUAL') => {
+                const safeType = type === 'AUTO' ? 'AUTO' : 'MANUAL';
+                setRefreshStatus(safeType);
+                setLastRefreshType(safeType);
+                return new Promise((resolve, reject) => {
+                    // If GPS is blocked/unavailable, let the user type coordinates so the app still works.
+                    const fallbackToManual = (reason) => {
+                        setRefreshStatus('IDLE');
+                        if (safeType === 'AUTO') {
+                            console.warn("Auto GPS refresh failed:", reason);
+                            reject(new Error(reason));
                             return;
                         }
-                    }
-                }
+                        const input = window.prompt(
+                            "GPS unavailable (" + reason + ").\nEnter your location manually as: latitude, longitude\n(e.g. 9.9252, 78.1198)",
+                            driverLocation ? driverLocation.lat.toFixed(5) + ", " + driverLocation.lng.toFixed(5) : ""
+                        );
+                        if (input) {
+                            const parts = input.split(',').map(s => parseFloat(s.trim()));
+                            if (parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+                                setDriverLocation({ lat: parts[0], lng: parts[1] });
+                                setDriverAccuracy(null);
+                                resolve({ lat: parts[0], lng: parts[1] });
+                                return;
+                            }
+                        }
+                        reject(new Error(reason));
+                    };
 
-                // 1. Check Permissions/Location
+                    const gpsProblem = gpsUnavailableReason();
+                    if (gpsProblem) {
+                        fallbackToManual(gpsProblem);
+                        return;
+                    }
+                    navigator.geolocation.getCurrentPosition((pos) => {
+                        const { latitude, longitude, accuracy } = pos.coords;
+                        setDriverLocation({ lat: latitude, lng: longitude });
+                        setDriverAccuracy(accuracy);
+                        setRefreshStatus('IDLE');
+                        resolve({ lat: latitude, lng: longitude });
+                    }, (err) => {
+                        fallbackToManual(err.message);
+                    }, { enableHighAccuracy: true, timeout: 30000, maximumAge: 0 }); // Age 0 for fresh
+                });
+            };
+
+            const handleDriverAction = async (action) => {
+                // Location was already freshly fetched and validated by DriverView's slide handler.
+                let currentLoc = driverLocation;
+
                 if (!currentLoc) {
-                    handleManualCheckIn();
+                    handleManualCheckIn().catch(() => { });
+                    setActionAttempt(prev => prev + 1);
                     return;
                 }
 
                 if (action === 'ACCEPT') {
                     setOrderStatus('ACCEPTED');
-                    // NO redirect to Admin view - stay on Driver view to see "At Pickup"
-                    // No logic check required for first slide
                 }
                 else if (action === 'ARRIVED_PICKUP') {
-                    // Check if near Pickup use currentLoc
                     if (currentLoc && pickup.lat) {
                         const dist = getDistanceMeters(currentLoc.lat, currentLoc.lng, pickup.lat, pickup.lng);
                         if (dist > (pickup.radius || 500)) {
-                            // Using standard alert for now
                             alert("You are not at pickup location (" + Math.round(dist) + "m away).");
                             setActionAttempt(prev => prev + 1); // Reset swipe button
                             return;
@@ -1416,7 +1451,6 @@
                     setOrderStatus('IN_TRANSIT');
                 }
                 else if (action === 'ARRIVED_DROP') {
-                    // Check if near Drop use currentLoc
                     if (currentLoc && drop.lat) {
                         const dist = getDistanceMeters(currentLoc.lat, currentLoc.lng, drop.lat, drop.lng);
                         if (dist > (drop.radius || 500)) {
@@ -1434,28 +1468,9 @@
                 }
             };
 
-            // Manual Check-in (Backup button) - Updated to return Promise
-            const handleManualCheckIn = (type = 'MANUAL') => {
-                setRefreshStatus(type);
-                setLastRefreshType(type);
-                return new Promise((resolve, reject) => {
-                    navigator.geolocation.getCurrentPosition((pos) => {
-                        const { latitude, longitude, accuracy } = pos.coords;
-                        setDriverLocation({ lat: latitude, lng: longitude });
-                        setDriverAccuracy(accuracy);
-                        setRefreshStatus('IDLE');
-                        resolve({ lat: latitude, lng: longitude });
-                    }, (err) => {
-                        alert("GPS Error: " + err.message);
-                        setRefreshStatus('IDLE');
-                        reject(err);
-                    }, { enableHighAccuracy: true, timeout: 30000, maximumAge: 0 }); // Age 0 for fresh
-                });
-            };
-
-            // Sync manual check-in with timer reset
+            // Admin refresh button
             const handleAdminRefresh = () => {
-                handleManualCheckIn();
+                handleManualCheckIn('MANUAL').catch(() => { });
             }
 
             // AUTO REFRESH EFFECT (Global Control)
@@ -1466,7 +1481,7 @@
                     interval = setInterval(() => {
                         setRetryCountdown(prev => {
                             if (prev <= 1) {
-                                handleManualCheckIn('AUTO'); // Trigger refresh
+                                handleManualCheckIn('AUTO').catch(() => { }); // Trigger refresh
                                 return 10; // Reset countdown
                             }
                             return prev - 1;
@@ -1476,7 +1491,7 @@
                     setRetryCountdown(10); // Reset when inactive
                 }
                 return () => clearInterval(interval);
-            }, [isAutoRefresh]); // Removed 'view' dependency so it stays active
+            }, [isAutoRefresh]);
 
             // Drag Logic
             const dragStartY = useRef(0);
@@ -1515,7 +1530,13 @@
                         <div className="flex justify-between items-start">
                             <div className="bg-white/90 backdrop-blur shadow-lg border border-white/50 p-2 rounded-xl pointer-events-auto">
                                 <div className="flex items-center gap-2 flex-wrap">
-                                    <img src="./haggl-logo.png" className="h-8 object-contain" alt="Haggl Logistics" />
+                                    <img
+                                        src="./haggl-logo.png"
+                                        className="h-8 object-contain"
+                                        alt="Haggl Logistics"
+                                        onError={(e) => { e.currentTarget.style.display = 'none'; }}
+                                    />
+                                    <span className="font-black text-slate-800 tracking-tight text-sm">HAGGL</span>
                                     {orderStatus === 'ACCEPTED' && (
                                         <span className="bg-green-100 text-green-700 text-[10px] px-2 py-0.5 rounded-full border border-green-200 uppercase tracking-wider">
                                             Live Tracking
@@ -1661,10 +1682,8 @@
                             targetLng={activeTarget.lng}
                             radius={activeTarget.radius}
                             targetType={status === 'PICKUP' ? 'pickup' : 'drop'} // Pass type for color
-                            // Map Component now has explicit driverLocation prop to show the truck icon
                             driverLocation={driverLocation}
                             driverAccuracy={driverAccuracy}
-                            // And explicit route props to draw the blue line
                             routeStart={routingFrom}
                             routeEnd={routingTo}
                             onRouteFound={(dist, time) => setRouteStats({ distance: dist, time: time })}
